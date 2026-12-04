@@ -156,9 +156,57 @@ local function ledgerEqual(a, b)
 	return true
 end
 
+-- computeFinanceTable returns a new FinanceData object on every call. The vanilla table compares them
+-- with `==`; equals() is the same content comparison, tried as well in case `==` is identity only.
+local function financeDataEqual(a, b)
+	if a == b then return true end
+	if a == nil or b == nil then return false end
+	local ok, same = pcall(function() return a:equals(b) end)
+	return ok and same == true
+end
+
+-- The getters below hand back the previous state object when nothing changed, so identity is enough here.
+local function sameState(a, b)
+	return a == b
+end
+
+-- How often the statements re-read the game while the window is open (the game's default is 0.5 s).
+local REFRESH_SECONDS = 2
+
+-- Income statement / cash flow: the 4 period columns plus the depreciation inputs (recorded year-end
+-- values + live vehicle value), and the statements computed from them. One state, so a tick causes at
+-- most one re-render, and nothing is calculated while rendering. Not refreshed while another view is showing.
+local function makeMainState(old, tab)
+	if old ~= nil and (tab == "Vanilla" or tab == "Balance") then return old end
+	local period = makePeriodState()
+	local ledger = readLedgerYears()
+	local liveNbv = totalVehicleBookValue()
+	local year = api.engine.util.getYear()
+	local liveCash = api.engine.util.finance.getPlayersBalance(api.engine.util.getPlayer()) -- nil == infinite money
+	if old ~= nil and old.liveNbv == liveNbv and old.year == year and old.liveCash == liveCash
+		and ledgerEqual(old.ledger, ledger) and financeDataEqual(old.period, period) then
+		return old
+	end
+
+	local normalizedPeriods = normalize(period)
+	if ledger ~= nil then
+		normalizedPeriods.ledger = { nbvEnd = ledger, currentYear = year, liveNbv = liveNbv }
+	end
+	local computed = accounting.compute(normalizedPeriods)
+	return {
+		period = period, ledger = ledger, liveNbv = liveNbv, year = year, liveCash = liveCash,
+		computed = computed,
+		cashChecks = accounting.cashFlowChecks(computed, liveCash),
+	}
+end
+
 -- Balance sheet: widest available history (for cumulative capex / retained earnings) plus live values.
+-- The sheet itself is computed here, not while rendering: the history can be 250 columns wide, and
+-- copying it out of the engine is the expensive part. Only refreshed while its view is open.
 local FIRST_GAME_YEAR = 1840
-local function makeBalanceState()
+local function makeBalanceState(old, tab)
+	if tab ~= "Balance" then return old end
+
 	local player = api.engine.util.getPlayer()
 	local config = api.type.ChartConfig.new()
 	local years = api.engine.util.getYear() - FIRST_GAME_YEAR + 1
@@ -169,24 +217,21 @@ local function makeBalanceState()
 
 	local account = api.engine.getComponent(player, api.type.ComponentType.ACCOUNT)
 	local loan = account and account.loan or 0
-
+	local cash = api.engine.util.finance.getPlayersBalance(player) -- nil == infinite money
 	local bookValue = totalVehicleBookValue()
+
+	if old ~= nil and old.cash == cash and old.loan == loan and old.vehicleBookValue == bookValue
+		and financeDataEqual(old.fd, fd) then
+		return old
+	end
 
 	return {
 		fd = fd,
-		cash = api.engine.util.finance.getPlayersBalance(player), -- nil == infinite money
+		cash = cash,
 		loan = loan,
 		vehicleBookValue = bookValue,
+		sheet = accounting.balanceSheet(normalize(fd), { cash = cash, loan = loan, vehicleBookValue = bookValue }),
 	}
-end
-
-local function periodStateEqual(a, b)
-	return a == b
-end
-
-local function balanceStateEqual(a, b)
-	if a == nil or b == nil then return a == b end
-	return a.cash == b.cash and a.loan == b.loan and a.vehicleBookValue == b.vehicleBookValue and a.fd == b.fd
 end
 
 -- ---------------------------------------------------------------------------
@@ -582,82 +627,71 @@ local StatementsRecipe = react.RegisterRecipe("FinancesTable", function()
 		sectionStates[key]:set(expanded[key] == 1 and 0 or 1)
 	end
 
-	local periodState = engine_react_util.useStepStateTimer(makePeriodState, nil, periodStateEqual)
+	local current = tabState:old()
 
-	-- the balance sheet walks every vehicle, so only refresh it while its tab is open
+	local mainState = engine_react_util.useStepStateTimer(function(old)
+		return makeMainState(old, tabState:old())
+	end, REFRESH_SECONDS, sameState)
 	local balanceState = engine_react_util.useStepStateTimer(function(old)
-		if tabState:old() ~= "Balance" then return old end
-		return makeBalanceState()
-	end, nil, balanceStateEqual)
+		return makeBalanceState(old, tabState:old())
+	end, REFRESH_SECONDS, sameState)
 
-	-- depreciation inputs: recorded year-end values + live vehicle value (skipped on tabs that don't need it)
-	local ledgerState = engine_react_util.useStepStateTimer(readLedgerYears, nil, ledgerEqual)
-	local liveValueState = engine_react_util.useStepStateTimer(function(old)
-		local tab = tabState:old()
-		if tab == "Vanilla" or tab == "Balance" then return old end
-		return totalVehicleBookValue()
-	end, nil)
-
-	local normalizedPeriods = normalize(periodState:old())
-	local ledgerYears = ledgerState:old()
-	if ledgerYears ~= nil then
-		normalizedPeriods.ledger = {
-			nbvEnd = ledgerYears,
-			currentYear = api.engine.util.getYear(),
-			liveNbv = liveValueState:old(),
-		}
-	end
-	local computed = accounting.compute(normalizedPeriods)
-
-	local liveCash = api.engine.util.finance.getPlayersBalance(api.engine.util.getPlayer())
-
-	local incomePage = statementPage(
-		tr("Income Statement"),
-		buildTable("is", computed.headers, incomeStatementRows(computed), expanded, toggleSection, selectedRowKeyRef),
-		(function()
+	-- Only the visible page is built: each one is a few hundred nodes.
+	local page
+	if current == "Vanilla" then
+		page = react.CallOriginalRecipe(original_finances_table)
+	elseif current == "Balance" then
+		local bs = balanceState:old()
+		if bs == nil then
+			page = placeholderPage(tr("Loading balance sheet..."))
+		else
+			local sheet = bs.sheet
 			local checks = {
-				{ ok = true, text = tr("Capital expenditure is excluded from net income (shown as a memo line)") },
-				accounting.cashFlowChecks(computed, liveCash)[1],
+				{ ok = sheet.balances, text = tr("Assets = Liabilities + Equity") },
+				{ ok = math.abs(sheet.unreconciled) < 1, text = tr("Loan flows in the data window match the live loan balance") },
+				{ ok = true, text = tr("Data window (periods)") .. ": " .. tostring(sheet.windowPeriods) .. ", " ..
+					tostring(sheet.windowFirst) .. " ... " .. tostring(sheet.windowLast) },
 			}
-			if not computed.hasLedger then
-				checks[#checks + 1] = { ok = false, text = tr("Depreciation ledger (game script) not found: depreciation shown as 0") }
-			elseif not computed.depreciationComplete then
-				checks[#checks + 1] = { ok = true, text = tr("Depreciation not available for periods before the ledger started (shown as 0)") }
+			if sheet.infiniteMoney then
+				checks[#checks + 1] = { ok = false, text = tr("Infinite-money mode: cash shown as 0") }
 			end
-			return checks
-		end)()
-	)
-
-	local cashPage = statementPage(
-		tr("Cash Flow Statement"),
-		buildTable("cf", computed.headers, cashFlowRows(computed), expanded, toggleSection, selectedRowKeyRef),
-		accounting.cashFlowChecks(computed, liveCash)
-	)
-
-	local balancePage
-	local bs = balanceState:old()
-	if bs == nil then
-		balancePage = placeholderPage(tr("Loading balance sheet..."))
-	else
-		local sheet = accounting.balanceSheet(normalize(bs.fd), {
-			cash = bs.cash,
-			loan = bs.loan,
-			vehicleBookValue = bs.vehicleBookValue,
-		})
-		local checks = {
-			{ ok = sheet.balances, text = tr("Assets = Liabilities + Equity") },
-			{ ok = math.abs(sheet.unreconciled) < 1, text = tr("Loan flows in the data window match the live loan balance") },
-			{ ok = true, text = tr("Data window (periods)") .. ": " .. tostring(sheet.windowPeriods) .. ", " ..
-				tostring(sheet.windowFirst) .. " ... " .. tostring(sheet.windowLast) },
-		}
-		if sheet.infiniteMoney then
-			checks[#checks + 1] = { ok = false, text = tr("Infinite-money mode: cash shown as 0") }
+			page = statementPage(
+				tr("Balance Sheet (as of now)"),
+				buildTable("bs", { tr("Now") }, balanceSheetRows(sheet), expanded, toggleSection, selectedRowKeyRef),
+				checks
+			)
 		end
-		balancePage = statementPage(
-			tr("Balance Sheet (as of now)"),
-			buildTable("bs", { tr("Now") }, balanceSheetRows(sheet), expanded, toggleSection, selectedRowKeyRef),
-			checks
-		)
+	else
+		local main = mainState:old()
+		if main == nil then
+			page = placeholderPage("") -- state not read yet
+		else
+			local computed = main.computed
+			local cashChecks = main.cashChecks
+
+			if current == "Cash" then
+				page = statementPage(
+					tr("Cash Flow Statement"),
+					buildTable("cf", computed.headers, cashFlowRows(computed), expanded, toggleSection, selectedRowKeyRef),
+					cashChecks
+				)
+			else
+				local checks = {
+					{ ok = true, text = tr("Capital expenditure is excluded from net income (shown as a memo line)") },
+					cashChecks[1],
+				}
+				if not computed.hasLedger then
+					checks[#checks + 1] = { ok = false, text = tr("Depreciation ledger (game script) not found: depreciation shown as 0") }
+				elseif not computed.depreciationComplete then
+					checks[#checks + 1] = { ok = true, text = tr("Depreciation not available for periods before the ledger started (shown as 0)") }
+				end
+				page = statementPage(
+					tr("Income Statement"),
+					buildTable("is", computed.headers, incomeStatementRows(computed), expanded, toggleSection, selectedRowKeyRef),
+					checks
+				)
+			end
+		end
 	end
 
 	-- The four views are plain buttons, not a nested TabWidget: a second tab widget inside the
@@ -672,18 +706,11 @@ local StatementsRecipe = react.RegisterRecipe("FinancesTable", function()
 	local viewButtons = {}
 	for _, view in ipairs(views) do
 		viewButtons[#viewButtons + 1] = builtin.Button{
-			meta = { localKey = "view_" .. view.key, class = (tabState:old() == view.key) and "primary" or nil },
+			meta = { localKey = "view_" .. view.key, class = (current == view.key) and "primary" or nil },
 			content = builtin.TextView{ meta = { class = "font-scale-body" }, text = view.label },
 			onClick = function() tabState:set(view.key) end,
 		}
 	end
-
-	local current = tabState:old()
-	local page
-	if current == "Cash" then page = cashPage
-	elseif current == "Balance" then page = balancePage
-	elseif current == "Vanilla" then page = react.CallOriginalRecipe(original_finances_table)
-	else page = incomePage end
 
 	return builtin.BoxLayout{
 		orientation = builtin.type.Orientation.Vertical,
